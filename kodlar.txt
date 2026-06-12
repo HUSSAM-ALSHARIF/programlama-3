@@ -1,0 +1,403 @@
+================================================================================
+                         MovieGraphPy - Kaynak Kodları
+================================================================================
+Ders: Programlama Lab 1
+Proje: 3. Ödev - Neo4j Film Veritabanı Uygulaması
+================================================================================
+
+
+================================================================================
+                              DOSYA: main.py
+================================================================================
+
+# -*- coding: utf-8 -*-
+from abc import ABC, abstractmethod
+from db import MovieDatabase
+
+# Neo4j bağlantı bilgileri - kendi ayarlarınıza göre değiştirin
+NEO4J_URI = "bolt://localhost:7687"
+NEO4J_USER = "neo4j"
+NEO4J_PASSWORD = "password12"  # Kendi şifrenizi girin
+
+
+class BaseMenu(ABC):
+    """CLI menü için temel sınıf"""
+    
+    def __init__(self, title):
+        self.title = title
+        self.running = True
+    
+    @abstractmethod
+    def get_menu_options(self):
+        """Menü seçeneklerini döndür - dict {numara: (açıklama, fonksiyon)}"""
+        pass
+    
+    def print_menu(self):
+        print("\n" + "=" * 40)
+        print(f"       {self.title}")
+        print("=" * 40)
+        for key, (desc, _) in self.get_menu_options().items():
+            print(f"{key}. {desc}")
+        print("=" * 40)
+    
+    def get_input(self, prompt):
+        """Kullanıcıdan input al"""
+        return input(prompt).strip()
+    
+    def run(self):
+        """Ana menü döngüsü"""
+        while self.running:
+            self.print_menu()
+            choice = self.get_input("Seçiminiz: ")
+            options = self.get_menu_options()
+            
+            if choice in options:
+                _, action = options[choice]
+                action()
+            else:
+                print("Geçersiz seçim!")
+    
+    def quit(self):
+        """Programdan çık"""
+        self.running = False
+        print("\nGüle güle!")
+
+
+class MovieMenu(BaseMenu):
+    """Film uygulaması menüsü"""
+    
+    def __init__(self, db):
+        super().__init__("MovieGraphPy - Ana Menü")
+        self.db = db
+        self.movies = []
+        self.selected_movie = None
+    
+    def get_menu_options(self):
+        return {
+            "1": ("Film Ara", self.search_movies),
+            "2": ("Film Detayı Göster", self.show_details),
+            "3": ("graph.json Oluştur", self.export_graph),
+            "4": ("Çıkış", self.quit)
+        }
+    
+    def search_movies(self):
+        keyword = self.get_input("\nArama kelimesi girin: ")
+        if not keyword:
+            print("Hata: Boş arama yapılamaz!")
+            return
+        
+        try:
+            self.movies = self.db.search(keyword)
+            self.selected_movie = None
+            
+            if not self.movies:
+                print(f"'{keyword}' için sonuç bulunamadı.")
+                return
+            
+            print(f"\n'{keyword}' için {len(self.movies)} sonuç bulundu:\n")
+            for i, movie in enumerate(self.movies, 1):
+                year = movie['year'] if movie['year'] else "?"
+                print(f"  {i}. {movie['title']} ({year})")
+        except Exception as e:
+            print(f"Hata: {e}")
+    
+    def show_details(self):
+        if not self.movies:
+            print("Önce film araması yapın!")
+            return
+        
+        try:
+            choice = self.get_input("\nFilm numarası girin: ")
+            if not choice.isdigit():
+                print("Hata: Geçerli bir numara girin!")
+                return
+            
+            index = int(choice) - 1
+            if index < 0 or index >= len(self.movies):
+                print("Hata: Geçersiz numara!")
+                return
+            
+            title = self.movies[index]["title"]
+            details = self.db.get_details(title)
+            
+            if not details:
+                print("Film detayları bulunamadı!")
+                return
+            
+            self.selected_movie = title
+            print("\n" + "-" * 40)
+            print(f"Film: {details['title']}")
+            print(f"Yıl: {details['year'] or 'Bilinmiyor'}")
+            print(f"Slogan: {details['tagline'] or 'Yok'}")
+            print(f"Yönetmen(ler): {', '.join(details['directors']) or 'Bilinmiyor'}")
+            print(f"Oyuncular: {', '.join(details['actors']) or 'Bilinmiyor'}")
+            print("-" * 40)
+        except Exception as e:
+            print(f"Hata: {e}")
+    
+    def export_graph(self):
+        if not self.selected_movie:
+            print("Önce bir film seçin (Detay Göster ile)!")
+            return
+        
+        try:
+            if self.db.save_graph_json(self.selected_movie):
+                print(f"\n'{self.selected_movie}' için graph.json oluşturuldu!")
+                print("Dosya: exports/graph.json")
+            else:
+                print("Graf oluşturulamadı!")
+        except Exception as e:
+            print(f"Hata: {e}")
+
+
+def main():
+    print("\nNeo4j'ye bağlanılıyor...")
+    try:
+        db = MovieDatabase(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD)
+        print("Bağlantı başarılı!")
+    except Exception as e:
+        print(f"Bağlantı hatası: {e}")
+        print("\nLütfen Neo4j'nin çalıştığından emin olun.")
+        return
+    
+    try:
+        menu = MovieMenu(db)
+        menu.run()
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
+
+
+================================================================================
+                              DOSYA: db.py
+================================================================================
+
+# -*- coding: utf-8 -*-
+from neo4j import GraphDatabase
+from abc import ABC, abstractmethod
+import json
+import os
+
+
+class BaseDatabase(ABC):
+    """Veritabanı işlemleri için temel sınıf"""
+    
+    def __init__(self, uri, user, password):
+        self.driver = None
+        self._connect(uri, user, password)
+    
+    def _connect(self, uri, user, password):
+        try:
+            self.driver = GraphDatabase.driver(uri, auth=(user, password))
+            self.driver.verify_connectivity()
+        except Exception as e:
+            raise ConnectionError(f"Veritabanına bağlanılamadı: {e}")
+    
+    def close(self):
+        if self.driver:
+            self.driver.close()
+    
+    def _run_query(self, query, **params):
+        """Sorgu çalıştır ve sonuçları döndür"""
+        with self.driver.session() as session:
+            result = session.run(query, **params)
+            return list(result)
+    
+    @abstractmethod
+    def search(self, keyword):
+        """Alt sınıflar implement etmeli"""
+        pass
+    
+    @abstractmethod
+    def get_details(self, identifier):
+        """Alt sınıflar implement etmeli"""
+        pass
+
+
+class MovieDatabase(BaseDatabase):
+    """Film veritabanı işlemleri"""
+    
+    def search(self, keyword):
+        """Film ara - başlıkta kelime geçen filmleri bul"""
+        if not keyword or not keyword.strip():
+            return []
+        
+        query = """
+        MATCH (m:Movie)
+        WHERE toLower(m.title) CONTAINS toLower($keyword)
+        RETURN m.title AS title, m.released AS year
+        ORDER BY m.released DESC
+        """
+        results = self._run_query(query, keyword=keyword.strip())
+        return [{"title": r["title"], "year": r["year"]} for r in results]
+    
+    # Alias - eski kod uyumluluğu için
+    def search_movies(self, keyword):
+        return self.search(keyword)
+
+    def get_details(self, title):
+        """Film detaylarını getir - yönetmenler ve oyuncular dahil"""
+        query = """
+        MATCH (m:Movie {title: $title})
+        OPTIONAL MATCH (d:Person)-[:DIRECTED]->(m)
+        OPTIONAL MATCH (a:Person)-[:ACTED_IN]->(m)
+        RETURN m.title AS title, 
+               m.released AS year, 
+               m.tagline AS tagline,
+               collect(DISTINCT d.name) AS directors,
+               collect(DISTINCT a.name)[0..5] AS actors
+        """
+        results = self._run_query(query, title=title)
+        if results:
+            record = results[0]
+            return {
+                "title": record["title"],
+                "year": record["year"],
+                "tagline": record["tagline"],
+                "directors": [d for d in record["directors"] if d],
+                "actors": record["actors"]
+            }
+        return None
+    
+    # Alias
+    def get_movie_details(self, title):
+        return self.get_details(title)
+    
+    def export_graph_json(self, title):
+        """Film grafını JSON olarak export et"""
+        query = """
+        MATCH (m:Movie {title: $title})
+        OPTIONAL MATCH (d:Person)-[:DIRECTED]->(m)
+        OPTIONAL MATCH (a:Person)-[:ACTED_IN]->(m)
+        RETURN m, collect(DISTINCT {person: d, rel: 'DIRECTED'}) AS directors,
+               collect(DISTINCT {person: a, rel: 'ACTED_IN'}) AS actors
+        """
+        results = self._run_query(query, title=title)
+        
+        if not results:
+            return None
+        
+        record = results[0]
+        nodes = []
+        relationships = []
+        node_ids = set()
+        
+        # Film node
+        movie = record["m"]
+        movie_id = f"movie_{title}"
+        nodes.append({
+            "id": movie_id,
+            "label": "Movie",
+            "properties": {
+                "title": movie["title"],
+                "released": movie["released"],
+                "tagline": movie.get("tagline", "")
+            }
+        })
+        node_ids.add(movie_id)
+        
+        # Yönetmenler ve oyuncuları ekle
+        for item in record["directors"] + record["actors"]:
+            if item["person"]:
+                person = item["person"]
+                person_id = f"person_{person['name']}"
+                if person_id not in node_ids:
+                    nodes.append({
+                        "id": person_id,
+                        "label": "Person",
+                        "properties": {"name": person["name"]}
+                    })
+                    node_ids.add(person_id)
+                relationships.append({
+                    "from": person_id,
+                    "to": movie_id,
+                    "type": item["rel"]
+                })
+        
+        return {"nodes": nodes, "relationships": relationships}
+    
+    def save_graph_json(self, title):
+        """Graf verisini exports/graph.json dosyasına kaydet"""
+        graph_data = self.export_graph_json(title)
+        if not graph_data:
+            return False
+        
+        os.makedirs("exports", exist_ok=True)
+        with open("exports/graph.json", "w", encoding="utf-8") as f:
+            json.dump(graph_data, f, ensure_ascii=False, indent=2)
+        return True
+
+
+================================================================================
+                           DOSYA: requirements.txt
+================================================================================
+
+neo4j>=5.0.0
+
+================================================================================
+                               DOSYA: add.py
+================================================================================
+from neo4j import GraphDatabase
+
+URI = "neo4j://127.0.0.1:7687"   # change if using Aura
+AUTH = ("neo4j", "hussam123321")
+
+driver = GraphDatabase.driver(URI, auth=AUTH)
+
+def add_movies(tx):
+    query = """
+    // === TITANIC ===
+    MERGE (t:Movie {title:'Titanic'})
+    SET t.released = 1997,
+        t.tagline = 'Nothing on Earth could come between them.'
+
+    MERGE (leo:Person {name:'Leonardo DiCaprio'})
+    SET leo.born = 1974
+
+    MERGE (kate:Person {name:'Kate Winslet'})
+    SET kate.born = 1975
+
+    MERGE (james:Person {name:'James Cameron'})
+    SET james.born = 1954
+
+    MERGE (leo)-[:ACTED_IN {roles:['Jack Dawson']}]->(t)
+    MERGE (kate)-[:ACTED_IN {roles:['Rose DeWitt Bukater']}]->(t)
+    MERGE (james)-[:DIRECTED]->(t)
+    MERGE (james)-[:WROTE]->(t)
+
+    // === JOHN WICK ===
+    MERGE (jw:Movie {title:'John Wick'})
+    SET jw.released = 2014,
+        jw.tagline = 'Don’t set him off.'
+
+    MERGE (keanu:Person {name:'Keanu Reeves'})
+    SET keanu.born = 1964
+
+    MERGE (nyq:Person {name:'Michael Nyqvist'})
+    SET nyq.born = 1960
+
+    MERGE (chad:Person {name:'Chad Stahelski'})
+    SET chad.born = 1968
+
+    MERGE (keanu)-[:ACTED_IN {roles:['John Wick']}]->(jw)
+    MERGE (nyq)-[:ACTED_IN {roles:['Viggo Tarasov']}]->(jw)
+    MERGE (chad)-[:DIRECTED]->(jw)
+    """
+    tx.run(query)
+
+def main():
+    with driver.session(database="neo4j") as session:
+        session.execute_write(add_movies)
+        print("✅ Movies added successfully")
+
+    driver.close()
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+                                    SON
+================================================================================
